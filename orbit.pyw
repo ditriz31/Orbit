@@ -11,12 +11,14 @@ import ctypes.wintypes as wt
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
 import threading
 import time
 import winreg
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 try:  # pywin32: talks to open File Explorer windows so folders can open as tabs
@@ -38,7 +40,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "Orbit"
-APP_VERSION = "1.0.4"
+APP_VERSION = "1.0.5"
 FROZEN = getattr(sys, "frozen", False)  # running as a PyInstaller exe
 # program folder: where the exe (built version) or this .pyw file lives
 APP_DIR = Path(sys.executable).parent if FROZEN else Path(__file__).resolve().parent
@@ -493,6 +495,104 @@ class HotkeyHook(QObject):
                 self._swallow_up.discard(wparam)
                 return 1
         return user32.CallNextHookEx(None, code, wparam, lparam)
+
+
+# ---------------------------------------------------------------- targets that move when an app updates
+
+# Some apps install every version into a folder of its own, so a saved exe path dies with the next update:
+#   packaged apps (Claude, Store apps)   ...\WindowsApps\Claude_1.2.3.0_x64__publisher\app\claude.exe
+#   per-user updaters (Figma, Roblox)    ...\Figma\app-1.2.3\Figma.exe, ...\Versions\version-<hash>\Roblox.exe
+PACKAGE_PATH = re.compile(r"(?i)^.*\\WindowsApps\\([^\\_]+)_[^\\_]*_[^\\_]*_[^\\_]*_([^\\_]+)\\(.+)$")
+VERSION_FOLDER = re.compile(r"(?i)^(.*?)(?:(\d+(?:\.\d+)+)|([0-9a-f]{12,}))(.*)$")
+
+kernel32.GetPackagesByPackageFamily.argtypes = [
+    wt.LPCWSTR, ctypes.POINTER(wt.UINT), ctypes.POINTER(wt.LPWSTR), ctypes.POINTER(wt.UINT), wt.LPWSTR]
+kernel32.GetPackagesByPackageFamily.restype = wt.LONG
+kernel32.GetPackagePathByFullName.argtypes = [wt.LPCWSTR, ctypes.POINTER(wt.UINT), wt.LPWSTR]
+kernel32.GetPackagePathByFullName.restype = wt.LONG
+
+
+def _package_folders(family):
+    """Install folders of a packaged app's currently installed version."""
+    count, size = wt.UINT(0), wt.UINT(0)
+    kernel32.GetPackagesByPackageFamily(family, ctypes.byref(count), None, ctypes.byref(size), None)
+    if not count.value:
+        return []
+    names, buf = (wt.LPWSTR * count.value)(), ctypes.create_unicode_buffer(size.value)
+    if kernel32.GetPackagesByPackageFamily(family, ctypes.byref(count), names, ctypes.byref(size), buf):
+        return []
+    folders = []
+    for name in names:
+        length = wt.UINT(0)
+        kernel32.GetPackagePathByFullName(name, ctypes.byref(length), None)
+        path = ctypes.create_unicode_buffer(length.value or 1)
+        if length.value and not kernel32.GetPackagePathByFullName(name, ctypes.byref(length), path):
+            folders.append(path.value)
+    return folders
+
+
+def _newest_version(path):
+    """The same exe in the newest sibling version folder, or None. Only looks further when the saved folder
+    is gone, so side-by-side versions (Blender 5.2 and 5.3) stay separate. Squirrel folders (app-1.2.3 next
+    to Update.exe) always follow the newest one: Squirrel keeps the previous version around for a while."""
+    parts = Path(path).parts
+    for i in range(1, len(parts) - 1):
+        parent = Path(*parts[:i])
+        m = VERSION_FOLDER.match(parts[i])
+        if not m:
+            continue
+        squirrel = parts[i].lower().startswith("app-") and (parent / "Update.exe").exists()
+        if (parent / parts[i]).exists() and not squirrel:
+            continue
+        found = []
+        try:
+            siblings = [d.name for d in parent.iterdir()]
+        except OSError:
+            return None
+        for name in siblings:
+            n = VERSION_FOLDER.match(name)
+            exe = parent.joinpath(name, *parts[i + 1:])
+            if (n and bool(n[2]) == bool(m[2]) and (n[1].lower(), n[4].lower()) == (m[1].lower(), m[4].lower())
+                    and exe.is_file()):
+                # numbers compare by version, hashes have no order so the most recent file wins
+                key = [int(x) for x in n[2].split(".")] if n[2] else exe.stat().st_mtime
+                found.append((key, str(exe)))
+        return max(found)[1] if found else None
+    return None
+
+
+def current_target(path):
+    """Where a saved program lives now. Returns `path` itself unless an update moved it."""
+    full = os.path.expandvars(path)
+    if not full.lower().endswith(".exe"):
+        return path  # never guess for the user's own files and folders
+    try:
+        m = PACKAGE_PATH.match(full)
+        if m:
+            moved = next((p for p in (os.path.join(f, m[3]) for f in _package_folders(f"{m[1]}_{m[2]}"))
+                          if os.path.exists(p)), None)
+        else:
+            moved = _newest_version(full)
+    except (OSError, ValueError) as e:
+        log(f"looking for the current version of {full} failed: {e!r}")
+        return path
+    return moved if moved and os.path.normcase(moved) != os.path.normcase(full) else path
+
+
+def package_app_id(path):
+    """Version-independent id (AppUserModelID) of a packaged app's exe, or None."""
+    m = PACKAGE_PATH.match(path)
+    if not m:
+        return None
+    try:
+        root = ET.parse(os.path.join(path[:-len(m[3])], "AppxManifest.xml")).getroot()
+    except (OSError, ET.ParseError) as e:
+        log(f"reading the app manifest failed: {e!r}")
+        return None
+    for app in root.iterfind("{*}Applications/{*}Application"):
+        if os.path.normcase(app.get("Executable", "")) == os.path.normcase(m[3]):
+            return f"{m[1]}_{m[2]}!{app.get('Id')}"
+    return None
 
 
 # ---------------------------------------------------------------- wheel overlay
@@ -1746,7 +1846,27 @@ class OrbitApp(QObject):
         self.hook.set_settings_hotkey(cfg["settings_hotkey"])
         self.tray.setToolTip("Orbit\n" + self._hotkey_summary())
         self.settings_action.setText(f"Setting…  ({hotkey_label(cfg['settings_hotkey'])})")
+        self._follow_updates()
         self._warm_up()
+
+    def _follow_updates(self, slots=None):
+        """Point slots at the current version of apps that moved in an update, and remember it."""
+        if self.fallback:
+            return  # default settings must never be saved over the user's config
+        if slots is None:
+            slots = [s for w in self.cfg["wheels"] for pg in w["pages"] for s in pg["slots"]]
+        changed = False
+        for s in slots:
+            path = current_target(s["path"])
+            if path != s["path"]:
+                log(f"app moved: {s['path']} -> {path}")
+                s["path"] = path
+                changed = True
+        if changed:
+            try:
+                save_config(self.cfg)
+            except OSError as e:  # still works for this session; tried again next time
+                log(f"save_config failed: {e!r}")
 
     def _warm_up(self):
         """Prepare icons and the overlay window early so the first wheel does not stutter."""
@@ -1813,6 +1933,7 @@ class OrbitApp(QObject):
                 self.tray.showMessage("Orbit", f"This window is no longer open:\n{slot['name']}",
                                       QSystemTrayIcon.Warning, 3000)
             return
+        self._follow_updates([slot])  # the app may have updated since Orbit started
         path = os.path.expandvars(slot["path"])
         if not os.path.exists(path):
             self.tray.showMessage("Orbit", f"Not found:\n{path}", QSystemTrayIcon.Warning, 4000)
@@ -1829,6 +1950,12 @@ class OrbitApp(QObject):
         workdir = None
         if os.path.isfile(path) and not path.lower().endswith(".lnk"):
             workdir = os.path.dirname(path)
+        app_id = package_app_id(path)  # packaged apps start by id, like from the Start menu
+        if app_id:
+            result = shell32.ShellExecuteW(None, "open", f"shell:AppsFolder\\{app_id}", None, None, 1)
+            if result > 32:
+                return
+            log(f"starting {app_id} failed (error {result}); starting the exe instead")
         result = shell32.ShellExecuteW(None, "open", path, None, workdir, 1)  # SW_SHOWNORMAL
         if result <= 32:  # ShellExecute reports errors as values up to 32
             self.tray.showMessage("Orbit", f"Could not open {path}\n(error {result})", QSystemTrayIcon.Warning, 4000)
@@ -1892,6 +2019,7 @@ class OrbitApp(QObject):
                                 f"Your saved settings can't be read yet:\n{CONFIG_PATH}\n\n"
                                 "Orbit keeps retrying in the background. Try opening Setting again in a moment.")
             return
+        self._follow_updates()
         self.settings = SettingsDialog(self.cfg, self.hook, self.icon)
         QTimer.singleShot(0, self._bring_settings_front)
         if self.settings.exec() == QDialog.Accepted:
